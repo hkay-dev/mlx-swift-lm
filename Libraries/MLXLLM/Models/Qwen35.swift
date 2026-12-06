@@ -1120,7 +1120,7 @@ public class Qwen35TextModelInner: Module {
     private func decodeStep(_ inputs: MLXArray, _ cache: [KVCache?]) -> MLXArray? {
         guard inputs.ndim == 2, cache.count == layers.count else { return nil }
         let width = inputs.dim(1)
-        guard width == 1 || width == 4 || width == 8 || width == 12 || width == 16 || width == 24 || width == 32 || width == 64 else { return nil }
+        guard width == 1 || width == 4 || width == 8 || width == 12 || width == 16 || width == 24 || width == 32 || width == 40 || width == 48 || width == 64 else { return nil }
         if let ssmIdx,
             createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil
         {
