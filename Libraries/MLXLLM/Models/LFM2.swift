@@ -514,7 +514,7 @@ public class LFM2ModelInner: Module {
     private func compiledStep(_ inputs: MLXArray, _ cache: [KVCache]) -> MLXArray? {
         guard inputs.ndim == 2, cache.count == layers.count else { return nil }
         let width = inputs.dim(1)
-        guard width == 1 || width == 8 || width == 12 || width == 16 || width == 32 || width == 64 else { return nil }
+        guard width == 1 || width == 4 || width == 8 || width == 12 || width == 16 || width == 32 || width == 64 else { return nil }
 
         var convCaches = [MambaCache?](repeating: nil, count: layers.count)
         for (i, layer) in layers.enumerated() {
@@ -598,10 +598,11 @@ public class LFM2Model: Module, LLMModel, KVCacheDimensionProvider {
 
     public func tailLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
-        from logitsFrom: Int, checkpointAfter: Int? = nil
+        from logitsFrom: Int, to logitsTo: Int? = nil, checkpointAfter: Int? = nil
     ) -> LMOutput {
         let out = model(input.tokens, cache: cache)
-        let tail = logitsFrom > 0 ? out[0..., logitsFrom..., 0...] : out
+        let end = logitsTo ?? out.dim(1)
+        let tail = (logitsFrom > 0 || end < out.dim(1)) ? out[0..., logitsFrom ..< end, 0...] : out
         return LMOutput(logits: model.embedTokens.asLinear(tail))
     }
 

@@ -1120,7 +1120,7 @@ public class Qwen35TextModelInner: Module {
     private func decodeStep(_ inputs: MLXArray, _ cache: [KVCache?]) -> MLXArray? {
         guard inputs.ndim == 2, cache.count == layers.count else { return nil }
         let width = inputs.dim(1)
-        guard width == 1 || width == 8 || width == 12 || width == 16 || width == 32 || width == 64 else { return nil }
+        guard width == 1 || width == 4 || width == 8 || width == 12 || width == 16 || width == 32 || width == 64 else { return nil }
         if let ssmIdx,
             createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil
         {
@@ -1330,12 +1330,15 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public func tailLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
-        from logitsFrom: Int, checkpointAfter: Int? = nil
+        from logitsFrom: Int, to logitsTo: Int? = nil, checkpointAfter: Int? = nil
     ) -> LMOutput {
         let hiddenStates = model.forward(
             input.tokens, cache: cache, applyFinalNorm: true,
             checkpointAfter: checkpointAfter)
-        let tail = logitsFrom > 0 ? hiddenStates[0..., logitsFrom..., 0...] : hiddenStates
+        let end = logitsTo ?? hiddenStates.dim(1)
+        let tail =
+            (logitsFrom > 0 || end < hiddenStates.dim(1))
+            ? hiddenStates[0..., logitsFrom ..< end, 0...] : hiddenStates
         let logits: MLXArray
         if let lmHead {
             logits = lmHead(tail)

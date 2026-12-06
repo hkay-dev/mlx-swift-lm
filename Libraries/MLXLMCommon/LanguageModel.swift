@@ -382,7 +382,7 @@ public protocol LanguageModel: BaseLanguageModel, ChatConventionsProviding {
     /// speculative checkpoint after that many columns.
     func tailLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
-        from logitsFrom: Int, checkpointAfter: Int?
+        from logitsFrom: Int, to logitsTo: Int?, checkpointAfter: Int?
     ) -> LMOutput
 
     /// Models may implement this simplified interface if they do not produce any ``LMOutput/State``
@@ -422,11 +422,12 @@ extension LanguageModel {
 
     public func tailLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
-        from logitsFrom: Int, checkpointAfter: Int? = nil
+        from logitsFrom: Int, to logitsTo: Int? = nil, checkpointAfter: Int? = nil
     ) -> LMOutput {
         let out = callAsFunction(input, cache: cache, state: state)
-        guard logitsFrom > 0 else { return out }
-        return LMOutput(logits: out.logits[0..., logitsFrom..., 0...], state: out.state)
+        let end = logitsTo ?? out.logits.dim(1)
+        guard logitsFrom > 0 || end < out.logits.dim(1) else { return out }
+        return LMOutput(logits: out.logits[0..., logitsFrom ..< end, 0...], state: out.state)
     }
 
     /// Most language models have no derived inference state to prepare.
