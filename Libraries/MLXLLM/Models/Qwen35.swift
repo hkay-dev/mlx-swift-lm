@@ -325,7 +325,7 @@ final class Qwen35GatedDeltaNet: Module {
         guard fusedInputProjectionEnabled, let fusedInProj = fusedInputProjection.fused else {
             return (
                 inProjQKV(inputs),
-                inProjZ(inputs).reshaped(batch, -1, numVHeads, headVDim),
+                inProjZ(inputs).reshaped(batch, sequence, numVHeads, headVDim),
                 inProjB(inputs),
                 inProjA(inputs)
             )
@@ -339,7 +339,7 @@ final class Qwen35GatedDeltaNet: Module {
         return (
             projected[0..., 0..., ..<qkvEnd],
             projected[0..., 0..., qkvEnd ..< zEnd].reshaped(
-                batch, -1, numVHeads, headVDim),
+                batch, sequence, numVHeads, headVDim),
             projected[0..., 0..., zEnd ..< bEnd],
             projected[0..., 0..., bEnd ..< aEnd]
         )
@@ -412,9 +412,9 @@ final class Qwen35GatedDeltaNet: Module {
         let convOut = silu(convPre)
 
         let convSplit = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
-        let q = convSplit[0].reshaped(B, -1, numKHeads, headKDim)
-        let k = convSplit[1].reshaped(B, -1, numKHeads, headKDim)
-        let v = convSplit[2].reshaped(B, -1, numVHeads, headVDim)
+        let q = convSplit[0].reshaped(B, S, numKHeads, headKDim)
+        let k = convSplit[1].reshaped(B, S, numKHeads, headKDim)
+        let v = convSplit[2].reshaped(B, S, numVHeads, headVDim)
 
         let dtype = q.dtype
         let invScale = pow(Float(headKDim), -0.5)
@@ -485,7 +485,7 @@ final class Qwen35GatedDeltaNet: Module {
         }
 
         let gated = norm(out, gate: z)
-        return (outProj(gated.reshaped(B, -1, valueDim)), newConvState, newRecState, checkpoint)
+        return (outProj(gated.reshaped(B, S, -1)), newConvState, newRecState, checkpoint)
     }
 
     /// The S == 1 depthwise conv as elementwise multiply-adds, so `compile`
@@ -530,7 +530,6 @@ final class Qwen35GatedDeltaNet: Module {
 final class Qwen35Attention: Module {
     let attentionHeads: Int
     let kvHeads: Int
-    let headDim: Int
     let scale: Float
 
     @ModuleInfo(key: "q_proj") var qProj: Linear
@@ -547,7 +546,6 @@ final class Qwen35Attention: Module {
         let headDim = args.headDim ?? (args.hiddenSize / args.attentionHeads)
         self.attentionHeads = args.attentionHeads
         self.kvHeads = args.kvHeads
-        self.headDim = headDim
         self.scale = pow(Float(headDim), -0.5)
 
         _qProj.wrappedValue = Linear(
@@ -601,17 +599,19 @@ final class Qwen35Attention: Module {
     /// offset moves every token, and a trace would bake it in as a constant.
     func projectPreRope(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
         let B = x.dim(0)
+        let L = x.dim(1)
+
         let qProjOutput = qProj(x)
-        let qSplit = qProjOutput.reshaped(B, -1, attentionHeads, 2 * headDim).split(parts: 2, axis: -1)
+        let qSplit = qProjOutput.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
         var queries = qSplit[0]
-        let gate = qSplit[1].reshaped(B, -1, attentionHeads * headDim)
+        let gate = qSplit[1].reshaped(B, L, -1)
 
         var keys = kProj(x)
         var values = vProj(x)
 
         queries = qNorm(queries).transposed(0, 2, 1, 3)
-        keys = kNorm(keys.reshaped(B, -1, kvHeads, headDim)).transposed(0, 2, 1, 3)
-        values = values.reshaped(B, -1, kvHeads, headDim).transposed(0, 2, 1, 3)
+        keys = kNorm(keys.reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
+        values = values.reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
 
         return (queries, gate, keys, values)
     }
@@ -621,7 +621,7 @@ final class Qwen35Attention: Module {
         let merged =
             attention
             .transposed(0, 2, 1, 3)
-            .reshaped(attention.dim(0), -1, attentionHeads * headDim)
+            .reshaped(attention.dim(0), attention.dim(2), -1)
         return oProj(sigmoidMultiply(merged, gate))
     }
 }
@@ -939,22 +939,6 @@ public class Qwen35TextModelInner: Module {
             body: { model, index, arguments in
                 model.segmentBody(at: index, arguments)
             })
-        self.compiledMultiTokenSegments = CompiledDecodeSegmentCache(
-            count: segments.count,
-            shapeless: true,
-            state: { model, index in
-                var modules = model.traceState(forLayers: segments[index].layerIndices)
-                if index == 0 {
-                    modules.append(model.embedTokens)
-                }
-                if index == segments.count - 1 {
-                    modules.append(model.norm)
-                }
-                return modules
-            },
-            body: { model, index, arguments in
-                model.segmentBody(at: index, arguments)
-            })
         self.verifySegments = CompiledVerifySegmentCaches(
             count: segments.count,
             state: { model, index in
@@ -1089,16 +1073,15 @@ public class Qwen35TextModelInner: Module {
     /// update's in-place slice_update cannot live inside a trace, and
     /// everything else on a decode step is static-shaped, so the segments
     /// compile concretely.
-    static let maxCompiledStepWidth = 256
+    static let maxCompiledStepWidth = 65
     static let maxCompiledVerifyWidth = 65
 
-    private let compiledMultiTokenSegments: CompiledDecodeSegmentCache<Qwen35TextModelInner>
     private let verifySegments: CompiledVerifySegmentCaches<Qwen35TextModelInner>
 
     private func decodeStep(_ inputs: MLXArray, _ cache: [KVCache?]) -> MLXArray? {
-        guard inputs.ndim == 2, inputs.dim(0) == 1, cache.count == layers.count else { return nil }
+        guard inputs.ndim == 2, cache.count == layers.count else { return nil }
         let width = inputs.dim(1)
-        guard width >= 1, width <= Self.maxCompiledStepWidth else { return nil }
+        guard width == 1 || width == 17 || width == 33 || width == 49 || width == 65 else { return nil }
         if let ssmIdx,
             createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil
         {
@@ -1139,8 +1122,7 @@ public class Qwen35TextModelInner: Module {
                 args.append(mambaCache[1]!)
             }
 
-            let activeSegments = width == 1 ? compiledSegments : compiledMultiTokenSegments
-            let outputs = activeSegments(self, at: segmentIndex, args)
+            let outputs = compiledSegments(self, at: segmentIndex, args)
 
             carry = outputs[0]
             for (i, layerIndex) in segment.linearLayers.enumerated() {

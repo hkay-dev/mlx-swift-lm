@@ -161,10 +161,10 @@ class LFM2Attention: Module {
     }
 
     func projectPreRope(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
-        let B = x.dim(0)
-        let queries = qLayerNorm(qProj(x).reshaped(B, -1, args.attentionHeads, headDim)).transposed(0, 2, 1, 3)
-        let keys = kLayerNorm(kProj(x).reshaped(B, -1, args.kvHeads, headDim)).transposed(0, 2, 1, 3)
-        let values = vProj(x).reshaped(B, -1, args.kvHeads, headDim).transposed(0, 2, 1, 3)
+        let (B, L) = (x.dim(0), x.dim(1))
+        let queries = qLayerNorm(qProj(x).reshaped(B, L, args.attentionHeads, -1)).transposed(0, 2, 1, 3)
+        let keys = kLayerNorm(kProj(x).reshaped(B, L, args.kvHeads, -1)).transposed(0, 2, 1, 3)
+        let values = vProj(x).reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
         return (queries, keys, values)
     }
 
@@ -184,8 +184,8 @@ class LFM2Attention: Module {
     }
 
     func mergeAndProject(_ attention: MLXArray) -> MLXArray {
-        let B = attention.dim(0)
-        return outProj(attention.transposed(0, 2, 1, 3).reshaped(B, -1, args.attentionHeads * headDim))
+        let (B, L) = (attention.dim(0), attention.dim(2))
+        return outProj(attention.transposed(0, 2, 1, 3).reshaped(B, L, -1))
     }
 }
 
@@ -239,7 +239,7 @@ class LFM2ShortConv: Module {
         let C = BCxSplit[1]
         let xPart = BCxSplit[2]
         let Bx = concatenated([convState, B * xPart], axis: -2)
-        let newState = contiguous(Bx[0..., (-(lCache - 1))..., 0...])
+        let newState = contiguous(Bx[0..., (Bx.dim(1) - (lCache - 1))..., 0...])
         let convOut = conv(Bx)
         let y = C * convOut
         return (outProj(y), newState, Bx)
@@ -348,7 +348,7 @@ public class LFM2ModelInner: Module {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
     @ModuleInfo(key: "embedding_norm") var embeddingNorm: RMSNorm
 
-    private static let maxCompiledStepWidth = 256
+    private static let maxCompiledStepWidth = 65
     private let decodeSegments: [CompiledDecodeSegment]
     private let compiledSegments: CompiledDecodeSegmentCache<LFM2ModelInner>
 
@@ -374,7 +374,6 @@ public class LFM2ModelInner: Module {
         self.decodeSegments = segments
         self.compiledSegments = CompiledDecodeSegmentCache(
             count: segments.count,
-            shapeless: true,
             state: { model, index in
                 var modules: [Module] = segments[index].layerIndices.map { model.layers[$0] }
                 if index == 0 {
@@ -448,9 +447,9 @@ public class LFM2ModelInner: Module {
     }
 
     private func compiledStep(_ inputs: MLXArray, _ cache: [KVCache]) -> MLXArray? {
-        guard inputs.ndim == 2, inputs.dim(0) == 1, cache.count == layers.count else { return nil }
+        guard inputs.ndim == 2, cache.count == layers.count else { return nil }
         let width = inputs.dim(1)
-        guard width >= 1, width <= Self.maxCompiledStepWidth else { return nil }
+        guard width == 1 || width == 17 || width == 33 || width == 49 || width == 65 else { return nil }
 
         var convCaches = [MambaCache?](repeating: nil, count: layers.count)
         for (i, layer) in layers.enumerated() {

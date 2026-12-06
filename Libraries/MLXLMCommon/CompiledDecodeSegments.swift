@@ -73,17 +73,11 @@ package final class CompiledDecodeSegmentCache<Owner: Module>: CompiledTraceInva
 
     private let traces: [CompiledTrace<Owner>]
 
-    package init(
-        count: Int,
-        shapeless: Bool = false,
-        state: @escaping StateProvider,
-        body: @escaping Body
-    ) {
+    package init(count: Int, state: @escaping StateProvider, body: @escaping Body) {
         precondition(count > 0, "compiled decode requires at least one segment")
         self.traces = (0 ..< count).map { index in
             CompiledTrace<Owner>(
                 state: { state($0, index) },
-                shapeless: shapeless,
                 body: { owner, arguments in body(owner, index, arguments) })
         }
     }
