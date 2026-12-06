@@ -530,6 +530,7 @@ final class Qwen35GatedDeltaNet: Module {
 final class Qwen35Attention: Module {
     let attentionHeads: Int
     let kvHeads: Int
+    let headDim: Int
     let scale: Float
 
     @ModuleInfo(key: "q_proj") var qProj: Linear
@@ -546,6 +547,7 @@ final class Qwen35Attention: Module {
         let headDim = args.headDim ?? (args.hiddenSize / args.attentionHeads)
         self.attentionHeads = args.attentionHeads
         self.kvHeads = args.kvHeads
+        self.headDim = headDim
         self.scale = pow(Float(headDim), -0.5)
 
         _qProj.wrappedValue = Linear(
