@@ -42,6 +42,7 @@ public final class CompiledTrace<Owner: Module>: CompiledTraceInvalidating {
 
     private let state: StateProvider
     private let body: Body
+    private let shapeless: Bool
 
     // Compiled on first call rather than at init, because weights load later.
     // The lock keeps two concurrent first calls from installing rival traces.
@@ -52,9 +53,15 @@ public final class CompiledTrace<Owner: Module>: CompiledTraceInvalidating {
     /// - Parameters:
     ///   - state: the modules whose weights the body reads; the owner by
     ///     default, which covers a body that stays inside its own subtree
+    ///   - shapeless: compile once across varying input shapes (e.g. sequence length)
     ///   - body: the function to trace
-    public init(state: @escaping StateProvider = { [$0] }, body: @escaping Body) {
+    public init(
+        state: @escaping StateProvider = { [$0] },
+        shapeless: Bool = false,
+        body: @escaping Body
+    ) {
         self.state = state
+        self.shapeless = shapeless
         self.body = body
     }
 
@@ -106,7 +113,7 @@ public final class CompiledTrace<Owner: Module>: CompiledTraceInvalidating {
         // The one place in this package that captures a module in a compiled
         // body: `unowned` because the module stores the trace, and a strong
         // capture would cycle and leak the weights with it.
-        return MLX.compile(inputs: [weights]) { [unowned owner] arguments in
+        return MLX.compile(inputs: [weights], shapeless: shapeless) { [unowned owner] arguments in
             body(owner, arguments)
         }
     }
