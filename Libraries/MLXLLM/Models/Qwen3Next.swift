@@ -132,18 +132,40 @@ public final class Qwen3NextAttention: Module {
 }
 
 final class Qwen3NextMLP: Module, UnaryLayer {
+    let hiddenDimensions: Int
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
+    private let fusedGateUp = FusedQuantizedLinearProjectionCache()
 
     init(dimensions: Int, hiddenDimensions: Int) {
+        self.hiddenDimensions = hiddenDimensions
         _gateProj.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
         _downProj.wrappedValue = Linear(hiddenDimensions, dimensions, bias: false)
         _upProj.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
     }
 
+    var fusedGateUpTraceState: [Module] {
+        fusedGateUp.fused.map { [$0] } ?? []
+    }
+
+    @discardableResult
+    func prepareFusedGateUp() throws -> Bool {
+        try fusedGateUp.prepare(enabled: true, linears: [gateProj, upProj]) { sourceViews in
+            try update(
+                modules: ModuleChildren(values: [
+                    "gate_proj": .value(sourceViews[0]),
+                    "up_proj": .value(sourceViews[1]),
+                ]), verify: [])
+        }
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(swiGLU(gateProj(x), upProj(x)))
+        if let fused = fusedGateUp.fused {
+            let gateUp = fused(x)
+            return downProj(swiGLU(gateUp[.ellipsis, ..<hiddenDimensions], gateUp[.ellipsis, hiddenDimensions...]))
+        }
+        return downProj(swiGLU(gateProj(x), upProj(x)))
     }
 }
 

@@ -530,8 +530,9 @@ final class Qwen35GatedDeltaNet: Module {
 final class Qwen35Attention: Module {
     let attentionHeads: Int
     let kvHeads: Int
+    let headDim: Int
     let scale: Float
-
+    private let fusedQKV = FusedQuantizedLinearProjectionCache()
     @ModuleInfo(key: "q_proj") var qProj: Linear
     @ModuleInfo(key: "k_proj") var kProj: Linear
     @ModuleInfo(key: "v_proj") var vProj: Linear
@@ -546,8 +547,8 @@ final class Qwen35Attention: Module {
         let headDim = args.headDim ?? (args.hiddenSize / args.attentionHeads)
         self.attentionHeads = args.attentionHeads
         self.kvHeads = args.kvHeads
+        self.headDim = headDim
         self.scale = pow(Float(headDim), -0.5)
-
         _qProj.wrappedValue = Linear(
             args.hiddenSize, args.attentionHeads * headDim * 2, bias: args.attentionBias)
         _kProj.wrappedValue = Linear(
@@ -597,17 +598,44 @@ final class Qwen35Attention: Module {
     /// Projections up to (not including) rope: `x` → (queries, gate, keys,
     /// values). Rope stays outside the traced decode path on purpose: its
     /// offset moves every token, and a trace would bake it in as a constant.
+    var fusedQKVTraceState: [Module] {
+        fusedQKV.fused.map { [$0] } ?? []
+    }
+
+    @discardableResult
+    func prepareFusedQKV() throws -> Bool {
+        try fusedQKV.prepare(enabled: true, linears: [qProj, kProj, vProj]) { sourceViews in
+            try update(
+                modules: ModuleChildren(values: [
+                    "q_proj": .value(sourceViews[0]),
+                    "k_proj": .value(sourceViews[1]),
+                    "v_proj": .value(sourceViews[2]),
+                ]), verify: [])
+        }
+    }
+
     func projectPreRope(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
         let B = x.dim(0)
         let L = x.dim(1)
 
-        let qProjOutput = qProj(x)
+        let qProjOutput: MLXArray
+        var keys: MLXArray
+        var values: MLXArray
+        if let fused = fusedQKV.fused {
+            let projected = fused(x)
+            let qEnd = attentionHeads * headDim * 2
+            let kEnd = qEnd + kvHeads * headDim
+            qProjOutput = projected[.ellipsis, ..<qEnd]
+            keys = projected[.ellipsis, qEnd ..< kEnd]
+            values = projected[.ellipsis, kEnd...]
+        } else {
+            qProjOutput = qProj(x)
+            keys = kProj(x)
+            values = vProj(x)
+        }
         let qSplit = qProjOutput.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
         var queries = qSplit[0]
         let gate = qSplit[1].reshaped(B, L, -1)
-
-        var keys = kProj(x)
-        var values = vProj(x)
 
         queries = qNorm(queries).transposed(0, 2, 1, 3)
         keys = kNorm(keys.reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
@@ -783,24 +811,32 @@ final class Qwen35DecoderLayer: Module {
     // Every body stays inside this layer, so each trace's default state (the
     // layer's own weights) is complete.
     private let compiledLinearLayer = CompiledTrace<Qwen35DecoderLayer>(
-        state: { [$0] + ($0.linearAttn?.fusedProjectionTraceState ?? []) },
+        state: {
+            [$0]
+                + ($0.linearAttn?.fusedProjectionTraceState ?? [])
+                + (($0.mlp as? Qwen3NextMLP)?.fusedGateUpTraceState ?? [])
+        },
         body: { layer, arguments in
             let (out, newConvState, newRecState) = layer.linearLayerBody(
                 x: arguments[0], convState: arguments[1], recState: arguments[2])
             return [out, newConvState, newRecState]
         })
 
-    private let compiledAttentionPre = CompiledTrace<Qwen35DecoderLayer> { layer, arguments in
-        let (queries, gate, keys, values) = layer.attentionPreBody(x: arguments[0])
-        return [queries, gate, keys, values]
-    }
+    private let compiledAttentionPre = CompiledTrace<Qwen35DecoderLayer>(
+        state: { [$0] + ($0.selfAttn?.fusedQKVTraceState ?? []) },
+        body: { layer, arguments in
+            let (queries, gate, keys, values) = layer.attentionPreBody(x: arguments[0])
+            return [queries, gate, keys, values]
+        })
 
-    private let compiledAttentionPost = CompiledTrace<Qwen35DecoderLayer> { layer, arguments in
-        [
-            layer.attentionPostBody(
-                x: arguments[0], attention: arguments[1], gate: arguments[2])
-        ]
-    }
+    private let compiledAttentionPost = CompiledTrace<Qwen35DecoderLayer>(
+        state: { [$0] + (($0.mlp as? Qwen3NextMLP)?.fusedGateUpTraceState ?? []) },
+        body: { layer, arguments in
+            [
+                layer.attentionPostBody(
+                    x: arguments[0], attention: arguments[1], gate: arguments[2])
+            ]
+        })
 
     /// GDN decode layer as one traced function. A compiled function must be
     /// pure, so conv/recurrent state crosses the boundary explicitly.
@@ -1063,7 +1099,10 @@ public class Qwen35TextModelInner: Module {
     func traceState(forLayers indices: [Int]) -> [Module] {
         indices.flatMap { index -> [Module] in
             let layer = layers[index]
-            return [layer] + (layer.linearAttn?.fusedProjectionTraceState ?? [])
+            return [layer]
+                + (layer.linearAttn?.fusedProjectionTraceState ?? [])
+                + (layer.selfAttn?.fusedQKVTraceState ?? [])
+                + ((layer.mlp as? Qwen3NextMLP)?.fusedGateUpTraceState ?? [])
         }
     }
 
@@ -1081,7 +1120,7 @@ public class Qwen35TextModelInner: Module {
     private func decodeStep(_ inputs: MLXArray, _ cache: [KVCache?]) -> MLXArray? {
         guard inputs.ndim == 2, cache.count == layers.count else { return nil }
         let width = inputs.dim(1)
-        guard width == 1 || width == 17 || width == 33 || width == 49 || width == 65 else { return nil }
+        guard width == 1 || width == 8 || width == 12 || width == 16 || width == 32 || width == 64 else { return nil }
         if let ssmIdx,
             createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil
         {
@@ -1364,6 +1403,12 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         for layer in model.layers {
             if let linearAttn = layer.linearAttn {
                 _ = try linearAttn.prepareFusedInputProjection()
+            }
+            if let selfAttn = layer.selfAttn {
+                _ = try selfAttn.prepareFusedQKV()
+            }
+            if let denseMLP = layer.mlp as? Qwen3NextMLP {
+                _ = try denseMLP.prepareFusedGateUp()
             }
         }
     }

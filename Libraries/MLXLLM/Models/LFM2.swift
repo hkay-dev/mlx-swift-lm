@@ -118,6 +118,7 @@ class LFM2Attention: Module {
     @ModuleInfo(key: "k_layernorm") var kLayerNorm: RMSNorm
 
     let rope: RoPE
+    private let fusedQKV = FusedQuantizedLinearProjectionCache()
 
     public init(_ args: LFM2Configuration) {
         self.args = args
@@ -160,8 +161,33 @@ class LFM2Attention: Module {
         return mergeAndProject(output)
     }
 
+    var fusedQKVTraceState: [Module] {
+        fusedQKV.fused.map { [$0] } ?? []
+    }
+
+    @discardableResult
+    func prepareFusedQKV() throws -> Bool {
+        try fusedQKV.prepare(enabled: true, linears: [qProj, kProj, vProj]) { sourceViews in
+            try update(
+                modules: ModuleChildren(values: [
+                    "q_proj": .value(sourceViews[0]),
+                    "k_proj": .value(sourceViews[1]),
+                    "v_proj": .value(sourceViews[2]),
+                ]), verify: [])
+        }
+    }
+
     func projectPreRope(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
         let (B, L) = (x.dim(0), x.dim(1))
+        if let fused = fusedQKV.fused {
+            let projected = fused(x)
+            let qEnd = args.attentionHeads * headDim
+            let kEnd = qEnd + args.kvHeads * headDim
+            let queries = qLayerNorm(projected[.ellipsis, ..<qEnd].reshaped(B, L, args.attentionHeads, headDim)).transposed(0, 2, 1, 3)
+            let keys = kLayerNorm(projected[.ellipsis, qEnd ..< kEnd].reshaped(B, L, args.kvHeads, headDim)).transposed(0, 2, 1, 3)
+            let values = projected[.ellipsis, kEnd...].reshaped(B, L, args.kvHeads, headDim).transposed(0, 2, 1, 3)
+            return (queries, keys, values)
+        }
         let queries = qLayerNorm(qProj(x).reshaped(B, L, args.attentionHeads, -1)).transposed(0, 2, 1, 3)
         let keys = kLayerNorm(kProj(x).reshaped(B, L, args.kvHeads, -1)).transposed(0, 2, 1, 3)
         let values = vProj(x).reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
@@ -240,16 +266,28 @@ class LFM2ShortConv: Module {
         let xPart = BCxSplit[2]
         let Bx = concatenated([convState, B * xPart], axis: -2)
         let newState = contiguous(Bx[0..., (Bx.dim(1) - (lCache - 1))..., 0...])
-        let convOut = conv(Bx)
+        let convOut: MLXArray
+        if lCache == 3, !bias, conv.weight.ndim == 3, conv.weight.dim(1) == 3, conv.weight.dim(2) == 1 {
+            let L = x.dim(1)
+            let w = conv.weight.squeezed(axis: -1)
+            convOut =
+                Bx[0..., 0 ..< L, 0...] * w[0..., 0]
+                + Bx[0..., 1 ..< (L + 1), 0...] * w[0..., 1]
+                + Bx[0..., 2 ..< (L + 2), 0...] * w[0..., 2]
+        } else {
+            convOut = conv(Bx)
+        }
         let y = C * convOut
         return (outProj(y), newState, Bx)
     }
 }
 
 class LFM2MLP: Module, UnaryLayer {
+    let hiddenDim: Int
     @ModuleInfo(key: "w1") var w1: Linear
     @ModuleInfo(key: "w2") var w2: Linear
     @ModuleInfo(key: "w3") var w3: Linear
+    private let fusedGateUp = FusedQuantizedLinearProjectionCache()
 
     public init(
         dim: Int,
@@ -267,14 +305,34 @@ class LFM2MLP: Module, UnaryLayer {
             }
             adjustedFFDim = multipleOf * ((adjustedFFDim + multipleOf - 1) / multipleOf)
         }
+        self.hiddenDim = adjustedFFDim
 
         _w1.wrappedValue = Linear(dim, adjustedFFDim, bias: false)
         _w2.wrappedValue = Linear(adjustedFFDim, dim, bias: false)
         _w3.wrappedValue = Linear(dim, adjustedFFDim, bias: false)
     }
 
+    var fusedGateUpTraceState: [Module] {
+        fusedGateUp.fused.map { [$0] } ?? []
+    }
+
+    @discardableResult
+    func prepareFusedGateUp() throws -> Bool {
+        try fusedGateUp.prepare(enabled: true, linears: [w1, w3]) { sourceViews in
+            try update(
+                modules: ModuleChildren(values: [
+                    "w1": .value(sourceViews[0]),
+                    "w3": .value(sourceViews[1]),
+                ]), verify: [])
+        }
+    }
+
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        w2(swiGLU(w1(x), w3(x)))
+        if let fused = fusedGateUp.fused {
+            let gateUp = fused(x)
+            return w2(swiGLU(gateUp[.ellipsis, ..<hiddenDim], gateUp[.ellipsis, hiddenDim...]))
+        }
+        return w2(swiGLU(w1(x), w3(x)))
     }
 }
 
@@ -336,6 +394,10 @@ class LFM2DecoderLayer: Module {
         let h = x + r
         return h + feedForward(ffnNorm(h))
     }
+
+    var fusedProjectionTraceState: [Module] {
+        (attention?.fusedQKVTraceState ?? []) + feedForward.fusedGateUpTraceState
+    }
 }
 
 public class LFM2ModelInner: Module {
@@ -348,7 +410,7 @@ public class LFM2ModelInner: Module {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
     @ModuleInfo(key: "embedding_norm") var embeddingNorm: RMSNorm
 
-    private static let maxCompiledStepWidth = 65
+    private static let maxCompiledStepWidth = 64
     private let decodeSegments: [CompiledDecodeSegment]
     private let compiledSegments: CompiledDecodeSegmentCache<LFM2ModelInner>
 
@@ -375,7 +437,10 @@ public class LFM2ModelInner: Module {
         self.compiledSegments = CompiledDecodeSegmentCache(
             count: segments.count,
             state: { model, index in
-                var modules: [Module] = segments[index].layerIndices.map { model.layers[$0] }
+                var modules: [Module] = segments[index].layerIndices.flatMap { i -> [Module] in
+                    let layer = model.layers[i]
+                    return [layer] + layer.fusedProjectionTraceState
+                }
                 if index == 0 {
                     modules.append(model.embedTokens)
                 }
@@ -449,7 +514,7 @@ public class LFM2ModelInner: Module {
     private func compiledStep(_ inputs: MLXArray, _ cache: [KVCache]) -> MLXArray? {
         guard inputs.ndim == 2, cache.count == layers.count else { return nil }
         let width = inputs.dim(1)
-        guard width == 1 || width == 17 || width == 33 || width == 49 || width == 65 else { return nil }
+        guard width == 1 || width == 8 || width == 12 || width == 16 || width == 32 || width == 64 else { return nil }
 
         var convCaches = [MambaCache?](repeating: nil, count: layers.count)
         for (i, layer) in layers.enumerated() {
@@ -565,6 +630,13 @@ public class LFM2Model: Module, LLMModel, KVCacheDimensionProvider {
             } else {
                 ShortConvCache(windowSize: configuration.convLCache - 1)
             }
+        }
+    }
+
+    public func prepare() throws {
+        for layer in model.layers {
+            _ = try layer.attention?.prepareFusedQKV()
+            _ = try layer.feedForward.prepareFusedGateUp()
         }
     }
 }
