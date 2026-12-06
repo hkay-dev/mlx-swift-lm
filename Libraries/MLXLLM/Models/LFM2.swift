@@ -265,7 +265,7 @@ class LFM2ShortConv: Module {
         let C = BCxSplit[1]
         let xPart = BCxSplit[2]
         let Bx = concatenated([convState, B * xPart], axis: -2)
-        let newState = contiguous(Bx[0..., (Bx.dim(1) - (lCache - 1))..., 0...])
+        let newState = Bx[0..., (Bx.dim(1) - (lCache - 1))..., 0...]
         let convOut: MLXArray
         if lCache == 3, !bias, conv.weight.ndim == 3, conv.weight.dim(1) == 3, conv.weight.dim(2) == 1 {
             let L = x.dim(1)
