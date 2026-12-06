@@ -147,32 +147,45 @@ class LFM2Attention: Module {
     public func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
     ) -> MLXArray {
-        let (B, L) = (x.dim(0), x.dim(1))
-
-        var queries = qProj(x)
-        var keys = kProj(x)
-        var values = vProj(x)
-
-        queries = qLayerNorm(queries.reshaped(B, L, args.attentionHeads, -1)).transposed(0, 2, 1, 3)
-        keys = kLayerNorm(keys.reshaped(B, L, args.kvHeads, -1)).transposed(0, 2, 1, 3)
-        values = values.reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
-
+        let (queries, keys, values) = projectPreRope(x)
         let offset = cache?.ropeOffset
-        queries = applyRotaryPosition(rope, to: queries, offset: offset)
-        keys = applyRotaryPosition(rope, to: keys, offset: offset)
-
         let output = attentionWithCacheUpdate(
-            queries: queries,
-            keys: keys,
+            queries: applyRotaryPosition(rope, to: queries, offset: offset),
+            keys: applyRotaryPosition(rope, to: keys, offset: offset),
             values: values,
             cache: cache,
             scale: scale,
             mask: mask
         )
-        .transposed(0, 2, 1, 3)
-        .reshaped(B, L, -1)
+        return mergeAndProject(output)
+    }
 
-        return outProj(output)
+    func projectPreRope(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        let (B, L) = (x.dim(0), x.dim(1))
+        let queries = qLayerNorm(qProj(x).reshaped(B, L, args.attentionHeads, -1)).transposed(0, 2, 1, 3)
+        let keys = kLayerNorm(kProj(x).reshaped(B, L, args.kvHeads, -1)).transposed(0, 2, 1, 3)
+        let values = vProj(x).reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
+        return (queries, keys, values)
+    }
+
+    func attentionCacheStep(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        cache: KVCache, mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray {
+        let offset = cache.ropeOffset
+        return attentionWithCacheUpdate(
+            queries: applyRotaryPosition(rope, to: queries, offset: offset),
+            keys: applyRotaryPosition(rope, to: keys, offset: offset),
+            values: values,
+            cache: cache,
+            scale: scale,
+            mask: mask
+        )
+    }
+
+    func mergeAndProject(_ attention: MLXArray) -> MLXArray {
+        let (B, L) = (attention.dim(0), attention.dim(2))
+        return outProj(attention.transposed(0, 2, 1, 3).reshaped(B, L, -1))
     }
 }
 
@@ -205,30 +218,31 @@ class LFM2ShortConv: Module {
     }
 
     public func callAsFunction(_ x: MLXArray, cache: MambaCache?) -> MLXArray {
+        let state =
+            cache?[0] ?? MLXArray.zeros([x.dim(0), lCache - 1, args.hiddenSize], dtype: x.dtype)
+        let (out, newState, history) = forward(x, convState: state)
+        if let shortConv = cache as? ShortConvCache {
+            shortConv.recordConvStep(state: newState, history: history, width: x.dim(1))
+        } else if let cache {
+            cache[0] = newState
+            cache.advance(x.dim(1))
+        }
+        return out
+    }
+
+    func forward(
+        _ x: MLXArray, convState: MLXArray
+    ) -> (output: MLXArray, newState: MLXArray, history: MLXArray) {
         let BCx = inProj(x)
         let BCxSplit = BCx.split(parts: 3, axis: -1)
         let B = BCxSplit[0]
         let C = BCxSplit[1]
-        let x = BCxSplit[2]
-        var Bx = B * x
-
-        var state: MLXArray? = nil
-        if let cache {
-            state = cache[0]
-        }
-        if state == nil {
-            state = MLXArray.zeros([Bx.dim(0), lCache - 1, args.hiddenSize], dtype: Bx.dtype)
-        }
-
-        Bx = concatenated([state!, Bx], axis: -2)
-        if let cache {
-            cache[0] = contiguous(Bx[0..., (Bx.dim(1) - (lCache - 1))..., 0...])
-            cache.advance(x.dim(1))
-        }
-
+        let xPart = BCxSplit[2]
+        let Bx = concatenated([convState, B * xPart], axis: -2)
+        let newState = contiguous(Bx[0..., (Bx.dim(1) - (lCache - 1))..., 0...])
         let convOut = conv(Bx)
         let y = C * convOut
-        return outProj(y)
+        return (outProj(y), newState, Bx)
     }
 }
 
@@ -306,6 +320,22 @@ class LFM2DecoderLayer: Module {
         let out = h + feedForward(ffnNorm(h))
         return out
     }
+
+    func convLayerBody(x: MLXArray, convState: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        let (r, newState, history) = conv!.forward(operatorNorm(x), convState: convState)
+        let h = x + r
+        return (h + feedForward(ffnNorm(h)), newState, history)
+    }
+
+    func attentionPreBody(x: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        attention!.projectPreRope(operatorNorm(x))
+    }
+
+    func attentionPostBody(x: MLXArray, attentionOutput: MLXArray) -> MLXArray {
+        let r = attention!.mergeAndProject(attentionOutput)
+        let h = x + r
+        return h + feedForward(ffnNorm(h))
+    }
 }
 
 public class LFM2ModelInner: Module {
@@ -318,6 +348,10 @@ public class LFM2ModelInner: Module {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
     @ModuleInfo(key: "embedding_norm") var embeddingNorm: RMSNorm
 
+    private static let maxCompiledStepWidth = 65
+    private let decodeSegments: [CompiledDecodeSegment]
+    private let compiledSegments: CompiledDecodeSegmentCache<LFM2ModelInner>
+
     public init(_ args: LFM2Configuration) {
         self.args = args
         self.vocabularySize = args.vocabularySize
@@ -328,17 +362,43 @@ public class LFM2ModelInner: Module {
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: vocabularySize, dimensions: args.hiddenSize)
 
-        self.layers = (0 ..< numHiddenLayers).map { i in
+        let builtLayers = (0 ..< numHiddenLayers).map { i in
             LFM2DecoderLayer(args, layerIdx: i)
         }
+        self.layers = builtLayers
 
         _embeddingNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.normEps)
+
+        let segments = CompiledDecodeSegment.schedule(
+            linearLayers: builtLayers.map { !$0.isAttentionLayer })
+        self.decodeSegments = segments
+        self.compiledSegments = CompiledDecodeSegmentCache(
+            count: segments.count,
+            state: { model, index in
+                var modules: [Module] = segments[index].layerIndices.map { model.layers[$0] }
+                if index == 0 {
+                    modules.append(model.embedTokens)
+                }
+                if index == segments.count - 1 {
+                    modules.append(model.embeddingNorm)
+                }
+                return modules
+            },
+            body: { model, index, arguments in
+                model.segmentBody(at: index, arguments)
+            })
     }
 
     public func callAsFunction(
         _ inputs: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
         cache: [KVCache]? = nil, inputEmbeddings: MLXArray? = nil
     ) -> MLXArray {
+        if inputEmbeddings == nil, mask == nil, let caches = cache,
+            let step = compiledStep(inputs, caches)
+        {
+            return step
+        }
+
         var h = inputEmbeddings ?? embedTokens(inputs)
 
         let mask =
@@ -354,6 +414,97 @@ public class LFM2ModelInner: Module {
         }
 
         return embeddingNorm(h)
+    }
+
+    private func segmentBody(at index: Int, _ args: [MLXArray]) -> [MLXArray] {
+        let segment = decodeSegments[index]
+        var hiddenStates = index == 0 ? embedTokens(args[0]) : args[0]
+        let stateOffset = segment.attentionPostLayer == nil ? 1 : 2
+
+        if let post = segment.attentionPostLayer {
+            hiddenStates = layers[post].attentionPostBody(
+                x: hiddenStates, attentionOutput: args[1])
+        }
+
+        var states: [MLXArray] = []
+        for (i, layerIndex) in segment.linearLayers.enumerated() {
+            let (out, newState, history) = layers[layerIndex].convLayerBody(
+                x: hiddenStates, convState: args[stateOffset + i])
+            hiddenStates = out
+            states.append(newState)
+            states.append(history)
+        }
+
+        if let pre = segment.attentionPreLayer {
+            let (queries, keys, values) = layers[pre].attentionPreBody(x: hiddenStates)
+            return [hiddenStates] + states + [queries, keys, values]
+        }
+
+        if index == decodeSegments.count - 1 {
+            hiddenStates = embeddingNorm(hiddenStates)
+        }
+        return [hiddenStates] + states
+    }
+
+    private func compiledStep(_ inputs: MLXArray, _ cache: [KVCache]) -> MLXArray? {
+        guard inputs.ndim == 2, cache.count == layers.count else { return nil }
+        let width = inputs.dim(1)
+        guard width >= 1, width <= Self.maxCompiledStepWidth else { return nil }
+
+        var convCaches = [MambaCache?](repeating: nil, count: layers.count)
+        for (i, layer) in layers.enumerated() {
+            if !layer.isAttentionLayer {
+                guard let convCache = cache[i] as? MambaCache, convCache[0] != nil else {
+                    return nil
+                }
+                convCaches[i] = convCache
+            } else {
+                guard usesPlainAttentionCacheRoute(cache[i]) else { return nil }
+            }
+        }
+
+        let faMask: MLXFast.ScaledDotProductAttentionMaskMode
+        if let firstAttnIdx = args.fullAttnIdxs.first, firstAttnIdx < cache.count {
+            faMask = createAttentionMask(h: inputs, cache: cache[firstAttnIdx])
+        } else {
+            faMask = .none
+        }
+
+        var carry = inputs
+        var pendingAttention: [MLXArray] = []
+
+        for (segmentIndex, segment) in decodeSegments.enumerated() {
+            var args: [MLXArray] = [carry] + pendingAttention
+            for layerIndex in segment.linearLayers {
+                args.append(convCaches[layerIndex]![0]!)
+            }
+
+            let outputs = compiledSegments(self, at: segmentIndex, args)
+
+            carry = outputs[0]
+            for (i, layerIndex) in segment.linearLayers.enumerated() {
+                let convCache = convCaches[layerIndex]!
+                let newState = outputs[1 + 2 * i]
+                let history = outputs[2 + 2 * i]
+                if let shortConv = convCache as? ShortConvCache {
+                    shortConv.recordConvStep(state: newState, history: history, width: width)
+                } else {
+                    convCache[0] = newState
+                    convCache.advance(width)
+                }
+            }
+
+            pendingAttention = []
+            if let pre = segment.attentionPreLayer {
+                let head = 1 + 2 * segment.linearLayers.count
+                let attention = layers[pre].attention!.attentionCacheStep(
+                    queries: outputs[head], keys: outputs[head + 1],
+                    values: outputs[head + 2], cache: cache[pre], mask: faMask)
+                pendingAttention = [attention]
+            }
+        }
+
+        return carry
     }
 }
 
@@ -380,6 +531,15 @@ public class LFM2Model: Module, LLMModel, KVCacheDimensionProvider {
         return model.embedTokens.asLinear(out)
     }
 
+    public func tailLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
+        from logitsFrom: Int, checkpointAfter: Int? = nil
+    ) -> LMOutput {
+        let out = model(input.tokens, cache: cache)
+        let tail = logitsFrom > 0 ? out[0..., logitsFrom..., 0...] : out
+        return LMOutput(logits: model.embedTokens.asLinear(tail))
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var sanitizedWeights: [String: MLXArray] = [:]
 
@@ -403,7 +563,7 @@ public class LFM2Model: Module, LLMModel, KVCacheDimensionProvider {
             if configuration.fullAttnIdxs.contains(layerIdx) {
                 try makeAttentionKVCache(parameters: parameters)
             } else {
-                MambaCache()
+                ShortConvCache(windowSize: configuration.convLCache - 1)
             }
         }
     }

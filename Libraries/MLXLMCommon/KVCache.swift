@@ -1812,12 +1812,12 @@ public class MambaCache: ArraysCache {
             lengths: lengths.map { $0 - tokenCount })
     }
 
-    package var hasSpeculativeCheckpoint: Bool {
+    public var hasSpeculativeCheckpoint: Bool {
         speculativeCheckpoint != nil
     }
 
     @discardableResult
-    package func restoreSpeculativeCheckpoint() -> Bool {
+    public func restoreSpeculativeCheckpoint() -> Bool {
         guard let checkpoint = speculativeCheckpoint else { return false }
         cache = checkpoint.state
         offset = checkpoint.offset
@@ -1827,12 +1827,54 @@ public class MambaCache: ArraysCache {
         return true
     }
 
-    package func discardSpeculativeCheckpoint() {
+    public func discardSpeculativeCheckpoint() {
         speculativeCheckpoint = nil
     }
 
     public override func copy() -> any KVCache {
         let new = MambaCache()
+        copyContents(to: new)
+        return new
+    }
+}
+
+/// Trimmable conv-window cache for ShortConv layers (e.g. LFM2) whose state
+/// depends only on the last `windowSize` token rows. Retains the most recent
+/// pass's concatenated `[B, windowSize + width, H]` buffer so speculative
+/// decoding can trim rejected tail tokens in O(1) without rolling back
+/// accepted tokens.
+public final class ShortConvCache: MambaCache {
+    public let windowSize: Int
+    private var lastConvHistory: MLXArray?
+    private var lastPassWidth: Int = 0
+
+    public init(windowSize: Int, leftPadding: [Int]? = nil) {
+        self.windowSize = windowSize
+        super.init(leftPadding: leftPadding)
+    }
+
+    public override var isTrimmable: Bool { true }
+
+    public func recordConvStep(state: MLXArray, history: MLXArray, width: Int) {
+        self[0] = state
+        self.lastConvHistory = history
+        self.lastPassWidth = width
+        self.advance(width)
+    }
+
+    public override func trim(_ n: Int) -> Int {
+        guard n > 0, lastPassWidth > 0, let history = lastConvHistory else { return 0 }
+        let trimmed = min(n, lastPassWidth)
+        let keepEnd = history.dim(1) - trimmed
+        guard keepEnd >= windowSize else { return 0 }
+        self[0] = contiguous(history[0..., (keepEnd - windowSize) ..< keepEnd, 0...])
+        self.lastConvHistory = history[0..., ..<keepEnd, 0...]
+        self.lastPassWidth -= trimmed
+        return trimmed
+    }
+
+    public override func copy() -> any KVCache {
+        let new = ShortConvCache(windowSize: windowSize)
         copyContents(to: new)
         return new
     }

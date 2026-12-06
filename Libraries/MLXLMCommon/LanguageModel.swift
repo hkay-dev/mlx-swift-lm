@@ -376,6 +376,15 @@ public protocol LanguageModel: BaseLanguageModel, ChatConventionsProviding {
     func nextTokenLogits(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
         -> LMOutput
 
+    /// Evaluate all input positions, computing vocabulary logits only from
+    /// column `logitsFrom` onward (0 computes every position). When
+    /// `checkpointAfter` is set on hybrid recurrent models, saves a
+    /// speculative checkpoint after that many columns.
+    func tailLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
+        from logitsFrom: Int, checkpointAfter: Int?
+    ) -> LMOutput
+
     /// Models may implement this simplified interface if they do not produce any ``LMOutput/State``
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray
 
@@ -409,6 +418,15 @@ extension LanguageModel {
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
         callAsFunction(input, cache: cache, state: state)
+    }
+
+    public func tailLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
+        from logitsFrom: Int, checkpointAfter: Int? = nil
+    ) -> LMOutput {
+        let out = callAsFunction(input, cache: cache, state: state)
+        guard logitsFrom > 0 else { return out }
+        return LMOutput(logits: out.logits[0..., logitsFrom..., 0...], state: out.state)
     }
 
     /// Most language models have no derived inference state to prepare.

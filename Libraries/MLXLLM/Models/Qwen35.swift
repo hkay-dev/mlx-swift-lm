@@ -858,6 +858,18 @@ final class Qwen35DecoderLayer: Module {
         return (h + mlpForward(postAttentionLayerNorm(h)), newConvState, newRecState)
     }
 
+    func linearLayerVerifyBody(
+        x: MLXArray, convState: MLXArray, recState: MLXArray, checkpointAfter: Int
+    ) -> (MLXArray, MLXArray, MLXArray, (conv: MLXArray, recurrent: MLXArray)) {
+        let (r, newConvState, newRecState, checkpoint) = linearAttn!.forward(
+            inputLayerNorm(x), convState: convState, recState: recState, mask: nil,
+            checkpointAfter: checkpointAfter)
+        let h = x + r
+        return (
+            h + mlpForward(postAttentionLayerNorm(h)), newConvState, newRecState, checkpoint!
+        )
+    }
+
     func attentionPreBody(x: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
         selfAttn!.projectPreRope(inputLayerNorm(x))
     }
@@ -927,6 +939,21 @@ public class Qwen35TextModelInner: Module {
             body: { model, index, arguments in
                 model.segmentBody(at: index, arguments)
             })
+        self.verifySegments = CompiledVerifySegmentCaches(
+            count: segments.count,
+            state: { model, index in
+                var modules = model.traceState(forLayers: segments[index].layerIndices)
+                if index == 0 {
+                    modules.append(model.embedTokens)
+                }
+                if index == segments.count - 1 {
+                    modules.append(model.norm)
+                }
+                return modules
+            },
+            body: { model, index, checkpointAfter, arguments in
+                model.verifySegmentBody(at: index, checkpointAfter: checkpointAfter, arguments)
+            })
 
         super.init()
     }
@@ -946,8 +973,13 @@ public class Qwen35TextModelInner: Module {
         applyFinalNorm: Bool,
         checkpointAfter: Int? = nil
     ) -> MLXArray {
-        if applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
+        if applyFinalNorm, checkpointAfter == nil, let caches = cache,
             let step = decodeStep(inputs, caches)
+        {
+            return step
+        }
+        if applyFinalNorm, let caches = cache,
+            let step = verifyStep(inputs, caches, checkpointAfter: checkpointAfter)
         {
             return step
         }
@@ -1041,28 +1073,35 @@ public class Qwen35TextModelInner: Module {
     /// update's in-place slice_update cannot live inside a trace, and
     /// everything else on a decode step is static-shaped, so the segments
     /// compile concretely.
+    static let maxCompiledStepWidth = 65
+    static let maxCompiledVerifyWidth = 65
+
+    private let verifySegments: CompiledVerifySegmentCaches<Qwen35TextModelInner>
+
     private func decodeStep(_ inputs: MLXArray, _ cache: [KVCache?]) -> MLXArray? {
-        guard cache.count == layers.count else { return nil }
-        // The schedule is only valid when the masks the general path would
-        // build both come out empty.
+        guard inputs.ndim == 2, cache.count == layers.count else { return nil }
+        let width = inputs.dim(1)
+        guard width >= 1, width <= Self.maxCompiledStepWidth else { return nil }
         if let ssmIdx,
             createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil
         {
             return nil
         }
+        let faMask: MLXFast.ScaledDotProductAttentionMaskMode
         if let faIdx {
-            guard let faCache = cache[faIdx],
-                case .none = createAttentionMask(h: inputs, cache: faCache)
-            else { return nil }
+            guard let faCache = cache[faIdx] else { return nil }
+            let mask = createAttentionMask(h: inputs, cache: faCache)
+            if width == 1 {
+                guard case .none = mask else { return nil }
+            }
+            faMask = mask
+        } else {
+            faMask = .none
         }
 
-        // Cache kinds can change mid-generation (`maybeQuantizeKVCache` swaps
-        // array entries), so eligibility is re-checked every step.
         var mambaCaches = [MambaCache?](repeating: nil, count: layers.count)
         for (i, layer) in layers.enumerated() {
             if layer.isLinear {
-                // No GDN state yet (a single-token prompt): the general path
-                // builds the zero states.
                 guard let mambaCache = cache[i] as? MambaCache, mambaCache[0] != nil,
                     mambaCache[1] != nil
                 else { return nil }
@@ -1090,7 +1129,7 @@ public class Qwen35TextModelInner: Module {
                 let mambaCache = mambaCaches[layerIndex]!
                 mambaCache[0] = outputs[1 + 2 * i]
                 mambaCache[1] = outputs[2 + 2 * i]
-                mambaCache.advance(1)
+                mambaCache.advance(width)
             }
 
             pendingAttention = []
@@ -1098,7 +1137,107 @@ public class Qwen35TextModelInner: Module {
                 let head = segment.attentionOutputOffset
                 let attention = layers[pre].attentionCacheStep(
                     queries: outputs[head], keys: outputs[head + 2],
-                    values: outputs[head + 3], cache: cache[pre]!, mask: .none)
+                    values: outputs[head + 3], cache: cache[pre]!, mask: faMask)
+                pendingAttention = [attention, outputs[head + 1]]
+            }
+        }
+
+        return carry
+    }
+
+    private func verifySegmentBody(
+        at index: Int, checkpointAfter: Int, _ args: [MLXArray]
+    ) -> [MLXArray] {
+        let segment = decodeSegments[index]
+        var hiddenStates = index == 0 ? embedTokens(args[0]) : args[0]
+
+        if let post = segment.attentionPostLayer {
+            hiddenStates = layers[post].attentionPostBody(
+                x: hiddenStates, attention: args[1], gate: args[2])
+        }
+
+        var states: [MLXArray] = []
+        for (i, layerIndex) in segment.linearLayers.enumerated() {
+            let slot = segment.stateInputOffset + 2 * i
+            let (out, newConvState, newRecState, checkpoint) = layers[layerIndex]
+                .linearLayerVerifyBody(
+                    x: hiddenStates, convState: args[slot], recState: args[slot + 1],
+                    checkpointAfter: checkpointAfter)
+            hiddenStates = out
+            states += [newConvState, newRecState, checkpoint.conv, checkpoint.recurrent]
+        }
+
+        if let pre = segment.attentionPreLayer {
+            let (queries, gate, keys, values) = layers[pre].attentionPreBody(x: hiddenStates)
+            return [hiddenStates] + states + [queries, gate, keys, values]
+        }
+
+        if index == decodeSegments.count - 1 {
+            hiddenStates = norm(hiddenStates)
+        }
+        return [hiddenStates] + states
+    }
+
+    private func verifyStep(
+        _ inputs: MLXArray, _ cache: [KVCache?], checkpointAfter: Int?
+    ) -> MLXArray? {
+        guard inputs.ndim == 2, cache.count == layers.count else { return nil }
+        let width = inputs.dim(1)
+        guard width > 1, width <= Self.maxCompiledVerifyWidth,
+            let split = checkpointAfter, split > 0, split < width
+        else { return nil }
+        if let ssmIdx,
+            createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil
+        {
+            return nil
+        }
+
+        var mambaCaches = [MambaCache?](repeating: nil, count: layers.count)
+        for (i, layer) in layers.enumerated() {
+            if layer.isLinear {
+                guard let mambaCache = cache[i] as? MambaCache, mambaCache[0] != nil,
+                    mambaCache[1] != nil
+                else { return nil }
+                mambaCaches[i] = mambaCache
+            } else {
+                guard let kv = cache[i], usesPlainAttentionCacheRoute(kv) else { return nil }
+            }
+        }
+        let faMask =
+            faIdx.map { createAttentionMask(h: inputs, cache: cache[$0]) } ?? .none
+
+        var carry = inputs
+        var pendingAttention: [MLXArray] = []
+
+        for (segmentIndex, segment) in decodeSegments.enumerated() {
+            var args: [MLXArray] = [carry] + pendingAttention
+            for layerIndex in segment.linearLayers {
+                let mambaCache = mambaCaches[layerIndex]!
+                args.append(mambaCache[0]!)
+                args.append(mambaCache[1]!)
+            }
+
+            let outputs = verifySegments(self, at: segmentIndex, checkpointAfter: split, args)
+
+            carry = outputs[0]
+            for (i, layerIndex) in segment.linearLayers.enumerated() {
+                let mambaCache = mambaCaches[layerIndex]!
+                let base = 1 + 4 * i
+                mambaCache[0] = outputs[base]
+                mambaCache[1] = outputs[base + 1]
+                mambaCache.saveSpeculativeCheckpoint(
+                    convState: outputs[base + 2],
+                    recurrentState: outputs[base + 3],
+                    advancedBy: split)
+                mambaCache.advance(width)
+            }
+
+            pendingAttention = []
+            if let pre = segment.attentionPreLayer {
+                let head = 1 + 4 * segment.linearLayers.count
+                let attention = layers[pre].attentionCacheStep(
+                    queries: outputs[head], keys: outputs[head + 2],
+                    values: outputs[head + 3], cache: cache[pre]!, mask: faMask)
                 pendingAttention = [attention, outputs[head + 1]]
             }
         }
@@ -1148,6 +1287,23 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
         forward(input, cache: cache, state: state, lastTokenOnly: true)
+    }
+
+    public func tailLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
+        from logitsFrom: Int, checkpointAfter: Int? = nil
+    ) -> LMOutput {
+        let hiddenStates = model.forward(
+            input.tokens, cache: cache, applyFinalNorm: true,
+            checkpointAfter: checkpointAfter)
+        let tail = logitsFrom > 0 ? hiddenStates[0..., logitsFrom..., 0...] : hiddenStates
+        let logits: MLXArray
+        if let lmHead {
+            logits = lmHead(tail)
+        } else {
+            logits = model.embedTokens.asLinear(tail)
+        }
+        return LMOutput(logits: logits)
     }
 
     private func forward(
