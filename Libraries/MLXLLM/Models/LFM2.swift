@@ -267,7 +267,7 @@ class LFM2ShortConv: Module {
     func applyRambleWeightMode() {
         let nextIn = transformLinearForRambleWeightMode(inProj)
         let nextOut = transformLinearForRambleWeightMode(outProj)
-        var updates: [String: ModuleItem] = [:]
+        var updates: [String: NestedItem<String, Module>] = [:]
         if nextIn !== inProj { updates["in_proj"] = .value(nextIn) }
         if nextOut !== outProj { updates["out_proj"] = .value(nextOut) }
         if !updates.isEmpty {
