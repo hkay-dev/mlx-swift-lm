@@ -1816,6 +1816,10 @@ public class MambaCache: ArraysCache {
         speculativeCheckpoint != nil
     }
 
+    public var speculativeCheckpointState: [MLXArray] {
+        speculativeCheckpoint?.state.compactMap { $0 } ?? []
+    }
+
     @discardableResult
     public func restoreSpeculativeCheckpoint() -> Bool {
         guard let checkpoint = speculativeCheckpoint else { return false }
