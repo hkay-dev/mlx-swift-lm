@@ -64,7 +64,7 @@ let package = Package(
         .default(enabledTraits: ["FoundationModelsIntegration"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/hkay-dev/mlx-swift", revision: "c82071cf6d1649b19cb0554cf38c421248f12609"),
+        .package(url: "https://github.com/hkay-dev/mlx-swift", revision: "92052d4e3dac145c643a8da451b98ff7ddf616af"),
         // 602.0.0 floor: swift.org publishes signed prebuilt swift-syntax artifacts only for
         // >= 602 tags on current toolchains; a 600.x/601.x resolution falls back to the full
         // source compile of swift-syntax.
