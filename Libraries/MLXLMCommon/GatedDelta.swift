@@ -357,10 +357,11 @@ private func hasFastGatedDelta(q: MLXArray, v: MLXArray, mask: MLXArray?) -> Boo
 private func fastGatedDelta(
     q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray, state: MLXArray
 ) -> (MLXArray, MLXArray) {
-    let (y, state) = MLXFast.gatedDeltaUpdate(
-        queries: q.asType(.float32), keys: k.asType(.float32), values: v,
+    // mlx-swift includes ml-explore/mlx#4760 (gamma and beta stay float32 natively), so passing
+    // q and k in native half/bfloat16 unlocks M5 Max NAX chunk-16 gated_delta_fused_nax.
+    MLXFast.gatedDeltaUpdate(
+        queries: q, keys: k, values: v,
         gamma: g, beta: beta, initialState: state)
-    return (y.asType(q.dtype), state)
 }
 
 // MARK: - Public API
