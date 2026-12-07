@@ -296,28 +296,6 @@ final class Qwen35GatedDeltaNet: Module {
         fusedInputProjection.fused.map { [$0] } ?? []
     }
 
-    func applyRambleWeightMode() {
-        fusedInputProjection.applyRambleWeightMode()
-        let nextOut = transformLinearForRambleWeightMode(outProj)
-        if nextOut !== outProj {
-            try? update(modules: ModuleChildren(values: ["out_proj": .value(nextOut)]), verify: [])
-        }
-        if fusedInputProjection.fused == nil {
-            var updates: [String: NestedItem<String, Module>] = [:]
-            let nqkv = transformLinearForRambleWeightMode(inProjQKV)
-            let nz = transformLinearForRambleWeightMode(inProjZ)
-            let nb = transformLinearForRambleWeightMode(inProjB)
-            let na = transformLinearForRambleWeightMode(inProjA)
-            if nqkv !== inProjQKV { updates["in_proj_qkv"] = .value(nqkv) }
-            if nz !== inProjZ { updates["in_proj_z"] = .value(nz) }
-            if nb !== inProjB { updates["in_proj_b"] = .value(nb) }
-            if na !== inProjA { updates["in_proj_a"] = .value(na) }
-            if !updates.isEmpty {
-                try? update(modules: ModuleChildren(values: updates), verify: [])
-            }
-        }
-    }
-
     /// Build one physical quantized projection while retaining the four named
     /// module paths as storage-sharing views. This runs at most once between
     /// parameter/module updates; failed eligibility checks are not repeated on
@@ -622,14 +600,6 @@ final class Qwen35Attention: Module {
     /// offset moves every token, and a trace would bake it in as a constant.
     var fusedQKVTraceState: [Module] {
         fusedQKV.fused.map { [$0] } ?? []
-    }
-
-    func applyRambleWeightMode() {
-        fusedQKV.applyRambleWeightMode()
-        let nextO = transformLinearForRambleWeightMode(oProj)
-        if nextO !== oProj {
-            try? update(modules: ModuleChildren(values: ["o_proj": .value(nextO)]), verify: [])
-        }
     }
 
     @discardableResult
@@ -1442,24 +1412,6 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
             }
             if let denseMLP = layer.mlp as? Qwen3NextMLP {
                 _ = try denseMLP.prepareFusedGateUp()
-            }
-            if RambleWeightMode.current != .quant {
-                layer.linearAttn?.applyRambleWeightMode()
-                layer.selfAttn?.applyRambleWeightMode()
-                (layer.mlp as? Qwen3NextMLP)?.applyRambleWeightMode()
-            }
-        }
-        if RambleWeightMode.current == .fp16 {
-            if let lmHead {
-                let nextHead = transformLinearForRambleWeightMode(lmHead)
-                if nextHead !== lmHead {
-                    try update(modules: ModuleChildren(values: ["lm_head": .value(nextHead)]), verify: [])
-                }
-            } else {
-                let nextEmb = transformEmbeddingForRambleWeightMode(model.embedTokens)
-                if nextEmb !== model.embedTokens {
-                    try model.update(modules: ModuleChildren(values: ["embed_tokens": .value(nextEmb)]), verify: [])
-                }
             }
         }
     }

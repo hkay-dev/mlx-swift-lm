@@ -165,14 +165,6 @@ class LFM2Attention: Module {
         fusedQKV.fused.map { [$0] } ?? []
     }
 
-    func applyRambleWeightMode() {
-        fusedQKV.applyRambleWeightMode()
-        let nextOut = transformLinearForRambleWeightMode(outProj)
-        if nextOut !== outProj {
-            try? update(modules: ModuleChildren(values: ["out_proj": .value(nextOut)]), verify: [])
-        }
-    }
-
     @discardableResult
     func prepareFusedQKV() throws -> Bool {
         try fusedQKV.prepare(enabled: true, linears: [qProj, kProj, vProj]) { sourceViews in
@@ -264,17 +256,6 @@ class LFM2ShortConv: Module {
         return out
     }
 
-    func applyRambleWeightMode() {
-        let nextIn = transformLinearForRambleWeightMode(inProj)
-        let nextOut = transformLinearForRambleWeightMode(outProj)
-        var updates: [String: NestedItem<String, Module>] = [:]
-        if nextIn !== inProj { updates["in_proj"] = .value(nextIn) }
-        if nextOut !== outProj { updates["out_proj"] = .value(nextOut) }
-        if !updates.isEmpty {
-            try? update(modules: ModuleChildren(values: updates), verify: [])
-        }
-    }
-
     func forward(
         _ x: MLXArray, convState: MLXArray
     ) -> (output: MLXArray, newState: MLXArray, history: MLXArray) {
@@ -333,14 +314,6 @@ class LFM2MLP: Module, UnaryLayer {
 
     var fusedGateUpTraceState: [Module] {
         fusedGateUp.fused.map { [$0] } ?? []
-    }
-
-    func applyRambleWeightMode() {
-        fusedGateUp.applyRambleWeightMode()
-        let nextW2 = transformLinearForRambleWeightMode(w2)
-        if nextW2 !== w2 {
-            try? update(modules: ModuleChildren(values: ["w2": .value(nextW2)]), verify: [])
-        }
     }
 
     @discardableResult
@@ -424,16 +397,6 @@ class LFM2DecoderLayer: Module {
 
     var fusedProjectionTraceState: [Module] {
         (attention?.fusedQKVTraceState ?? []) + feedForward.fusedGateUpTraceState
-    }
-
-    func applyRambleWeightMode() {
-        if let attn = attention {
-            attn.applyRambleWeightMode()
-        }
-        if let sc = conv {
-            sc.applyRambleWeightMode()
-        }
-        feedForward.applyRambleWeightMode()
     }
 }
 
@@ -675,15 +638,6 @@ public class LFM2Model: Module, LLMModel, KVCacheDimensionProvider {
         for layer in model.layers {
             _ = try layer.attention?.prepareFusedQKV()
             _ = try layer.feedForward.prepareFusedGateUp()
-            if RambleWeightMode.current != .quant {
-                layer.applyRambleWeightMode()
-            }
-        }
-        if RambleWeightMode.current == .fp16 {
-            let nextEmb = transformEmbeddingForRambleWeightMode(model.embedTokens)
-            if nextEmb !== model.embedTokens {
-                try model.update(modules: ModuleChildren(values: ["embed_tokens": .value(nextEmb)]), verify: [])
-            }
         }
     }
 }

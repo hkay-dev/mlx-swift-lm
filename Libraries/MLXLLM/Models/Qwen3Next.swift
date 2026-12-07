@@ -149,14 +149,6 @@ final class Qwen3NextMLP: Module, UnaryLayer {
         fusedGateUp.fused.map { [$0] } ?? []
     }
 
-    func applyRambleWeightMode() {
-        fusedGateUp.applyRambleWeightMode()
-        let nextDown = transformLinearForRambleWeightMode(downProj)
-        if nextDown !== downProj {
-            try? update(modules: ModuleChildren(values: ["down_proj": .value(nextDown)]), verify: [])
-        }
-    }
-
     @discardableResult
     func prepareFusedGateUp() throws -> Bool {
         try fusedGateUp.prepare(enabled: true, linears: [gateProj, upProj]) { sourceViews in
