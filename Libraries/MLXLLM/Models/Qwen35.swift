@@ -296,6 +296,28 @@ final class Qwen35GatedDeltaNet: Module {
         fusedInputProjection.fused.map { [$0] } ?? []
     }
 
+    func applyRambleWeightMode() {
+        fusedInputProjection.applyRambleWeightMode()
+        let nextOut = transformLinearForRambleWeightMode(outProj)
+        if nextOut !== outProj {
+            try? update(modules: ModuleChildren(values: ["out_proj": .value(nextOut)]), verify: [])
+        }
+        if fusedInputProjection.fused == nil {
+            var updates: [String: NestedItem<String, Module>] = [:]
+            let nqkv = transformLinearForRambleWeightMode(inProjQKV)
+            let nz = transformLinearForRambleWeightMode(inProjZ)
+            let nb = transformLinearForRambleWeightMode(inProjB)
+            let na = transformLinearForRambleWeightMode(inProjA)
+            if nqkv !== inProjQKV { updates["in_proj_qkv"] = .value(nqkv) }
+            if nz !== inProjZ { updates["in_proj_z"] = .value(nz) }
+            if nb !== inProjB { updates["in_proj_b"] = .value(nb) }
+            if na !== inProjA { updates["in_proj_a"] = .value(na) }
+            if !updates.isEmpty {
+                try? update(modules: ModuleChildren(values: updates), verify: [])
+            }
+        }
+    }
+
     /// Build one physical quantized projection while retaining the four named
     /// module paths as storage-sharing views. This runs at most once between
     /// parameter/module updates; failed eligibility checks are not repeated on
