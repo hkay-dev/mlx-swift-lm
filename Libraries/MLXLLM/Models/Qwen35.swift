@@ -602,6 +602,14 @@ final class Qwen35Attention: Module {
         fusedQKV.fused.map { [$0] } ?? []
     }
 
+    func applyRambleWeightMode() {
+        fusedQKV.applyRambleWeightMode()
+        let nextO = transformLinearForRambleWeightMode(oProj)
+        if nextO !== oProj {
+            try? update(modules: ModuleChildren(values: ["o_proj": .value(nextO)]), verify: [])
+        }
+    }
+
     @discardableResult
     func prepareFusedQKV() throws -> Bool {
         try fusedQKV.prepare(enabled: true, linears: [qProj, kProj, vProj]) { sourceViews in
@@ -1412,6 +1420,24 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
             }
             if let denseMLP = layer.mlp as? Qwen3NextMLP {
                 _ = try denseMLP.prepareFusedGateUp()
+            }
+            if RambleWeightMode.current != .quant {
+                layer.linearAttn?.applyRambleWeightMode()
+                layer.selfAttn?.applyRambleWeightMode()
+                (layer.mlp as? Qwen3NextMLP)?.applyRambleWeightMode()
+            }
+        }
+        if RambleWeightMode.current == .fp16 {
+            if let lmHead {
+                let nextHead = transformLinearForRambleWeightMode(lmHead)
+                if nextHead !== lmHead {
+                    try update(modules: ModuleChildren(values: ["lm_head": .value(nextHead)]), verify: [])
+                }
+            } else {
+                let nextEmb = transformEmbeddingForRambleWeightMode(model.embedTokens)
+                if nextEmb !== model.embedTokens {
+                    try model.update(modules: ModuleChildren(values: ["embed_tokens": .value(nextEmb)]), verify: [])
+                }
             }
         }
     }
