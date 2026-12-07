@@ -263,18 +263,18 @@ private func losslessWidenAffineWeight(_ w: MLXArray, fromBits: Int, toBits: Int
             let wi = bit / 32
             let sh = UInt32(bit % 32)
             let src = wi == 0 ? w0 : (wi == 1 ? w1 : w2)
-            var v = src .>> sh
+            var v = rightShift(src, MLXArray(sh))
             if sh + 3 > 32 {
                 let nxt = wi == 0 ? w1 : w2
-                v = v | (nxt .<< UInt32(32 - sh))
+                v = bitwiseOr(v, leftShift(nxt, MLXArray(UInt32(32 - sh))))
             }
-            return v & mask
+            return bitwiseAnd(v, MLXArray(mask))
         }
         var outWords: [MLXArray] = []
         for ow in 0 ..< 4 {
             var acc = code(ow * 8)
             for j in 1 ..< 8 {
-                acc = acc | (code(ow * 8 + j) .<< UInt32(j * 4))
+                acc = bitwiseOr(acc, leftShift(code(ow * 8 + j), MLXArray(UInt32(j * 4))))
             }
             outWords.append(acc)
         }
@@ -290,18 +290,18 @@ private func losslessWidenAffineWeight(_ w: MLXArray, fromBits: Int, toBits: Int
             let wi = bit / 32
             let sh = UInt32(bit % 32)
             let src = wi == 0 ? w0 : (wi == 1 ? w1 : w2)
-            var v = src .>> sh
+            var v = rightShift(src, MLXArray(sh))
             if sh + 6 > 32 {
                 let nxt = wi == 0 ? w1 : w2
-                v = v | (nxt .<< UInt32(32 - sh))
+                v = bitwiseOr(v, leftShift(nxt, MLXArray(UInt32(32 - sh))))
             }
-            return v & mask
+            return bitwiseAnd(v, MLXArray(mask))
         }
         var outWords: [MLXArray] = []
         for ow in 0 ..< 4 {
             var acc = code(ow * 4)
             for j in 1 ..< 4 {
-                acc = acc | (code(ow * 4 + j) .<< UInt32(j * 8))
+                acc = bitwiseOr(acc, leftShift(code(ow * 4 + j), MLXArray(UInt32(j * 8))))
             }
             outWords.append(acc)
         }
